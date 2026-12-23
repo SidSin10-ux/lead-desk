@@ -9,7 +9,6 @@ export function createApp({ db, mailer = createMailer(db), clock = () => new Dat
   const app = express();
   app.use(express.json());
 
-
   function currentUser(req) {
     const id = Number(req.get('x-user-id'));
     if (!id) return null;
@@ -36,18 +35,34 @@ export function createApp({ db, mailer = createMailer(db), clock = () => new Dat
       return res.status(400).json({ error: 'Name, a valid email and a message are required' });
     }
     const leadTeam = TEAMS.includes(team) ? team : 'sales';
+    const trimmedName = name.trim();
+    const trimmedEmail = email.trim();
+    const trimmedMessage = message.trim();
+    const submissionId = typeof submission_id === 'string' && submission_id.trim() ? submission_id.trim() : null;
+
+    // Insert first so the unique index on submission_id atomically claims the submission
+    // before any async thank-you email is dispatched (prevents concurrent/cross-instance duplicates).
+    let leadId;
+    try {
+      const result = db
+        .prepare('INSERT INTO leads (name, email, phone, message, team, submission_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(trimmedName, trimmedEmail, phone ?? null, trimmedMessage, leadTeam, submissionId, clock().toISOString());
+      leadId = Number(result.lastInsertRowid);
+    } catch (err) {
+      if (submissionId && /UNIQUE constraint failed.*submission_id/i.test(err.message)) {
+        const existing = db.prepare('SELECT id FROM leads WHERE submission_id = ?').get(submissionId);
+        return res.status(200).json({ id: existing?.id ?? null, duplicate: true });
+      }
+      throw err;
+    }
 
     await mailer.send({
-      to: email,
+      to: trimmedEmail,
       subject: 'Thanks for your enquiry',
-      body: `Hi ${name.trim()}, thanks for getting in touch. Our ${leadTeam} team will reply shortly.`,
+      body: `Hi ${trimmedName}, thanks for getting in touch. Our ${leadTeam} team will reply shortly.`,
     });
 
-    const result = db
-      .prepare('INSERT INTO leads (name, email, phone, message, team, submission_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(name.trim(), email.trim(), phone ?? null, message.trim(), leadTeam, submission_id ?? null, clock().toISOString());
-
-    res.status(201).json({ id: Number(result.lastInsertRowid) });
+    res.status(201).json({ id: leadId });
   });
 
   app.get('/api/stats', (req, res) => {
